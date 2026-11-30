@@ -44,37 +44,42 @@ if [ "$MODE" = check ]; then
   exit 1
 fi
 
+# Fetch, verify, extract and patch the source. `--test` uses it when the scratch tree is absent, so a
+# fresh worktree can run the decision test without a full build.
+prepare_source() {
+  mkdir -p "$WORK/dl"
+  if [ ! -f "$WORK/dl/$TARBALL" ]; then
+    curl -fsSL -o "$WORK/dl/$TARBALL" "$URL"
+  fi
+  want=$(recorded tarball "$TARBALL")
+  got=$(sha "$WORK/dl/$TARBALL")
+  if [ -n "$want" ] && [ "$want" != "$got" ]; then
+    printf 'tarball digest mismatch: recorded %s, got %s\n' "$want" "$got" >&2
+    exit 1
+  fi
+  printf 'tarball %s %s\n' "$TARBALL" "$got"
+  rm -rf "$WORK/src"
+  mkdir -p "$WORK/src"
+  tar -xJf "$WORK/dl/$TARBALL" -C "$WORK/src" --strip-components=1
+  git -C "$WORK/src" init -q
+  git -C "$WORK/src" add -A
+  git -C "$WORK/src" -c user.name=builder -c user.email=builder@localhost commit -qm "qemu $VERSION"
+  if [ "$MODE" != par ]; then
+    for p in "$HERE"/series/*.patch; do
+      git -C "$WORK/src" -c user.name=builder -c user.email=builder@localhost am -q "$p"
+    done
+  fi
+}
+
 if [ "$MODE" = test ]; then
-  [ -f "$WORK/src/hw/vfio/vfio-radeon-reset.h" ] || { printf 'no patched source tree: run build.sh first\n' >&2; exit 1; }
+  [ -f "$WORK/src/hw/vfio/vfio-radeon-reset.h" ] || prepare_source
   cc -std=c11 -Wall -Wextra -Werror -I "$WORK/src" -I "$WORK/src/include" \
      -o "$WORK/test-reset-decide" "$HERE/tests/test-reset-decide.c"
   "$WORK/test-reset-decide"
   exit 0
 fi
 
-mkdir -p "$WORK/dl"
-if [ ! -f "$WORK/dl/$TARBALL" ]; then
-  curl -fsSL -o "$WORK/dl/$TARBALL" "$URL"
-fi
-want=$(recorded tarball "$TARBALL")
-got=$(sha "$WORK/dl/$TARBALL")
-if [ -n "$want" ] && [ "$want" != "$got" ]; then
-  printf 'tarball digest mismatch: recorded %s, got %s\n' "$want" "$got" >&2
-  exit 1
-fi
-printf 'tarball %s %s\n' "$TARBALL" "$got"
-
-rm -rf "$WORK/src"
-mkdir -p "$WORK/src"
-tar -xJf "$WORK/dl/$TARBALL" -C "$WORK/src" --strip-components=1
-git -C "$WORK/src" init -q
-git -C "$WORK/src" add -A
-git -C "$WORK/src" -c user.name=builder -c user.email=builder@localhost commit -qm "qemu $VERSION"
-if [ "$MODE" = build ]; then
-  for p in "$HERE"/series/*.patch; do
-    git -C "$WORK/src" -c user.name=builder -c user.email=builder@localhost am -q "$p"
-  done
-fi
+prepare_source
 
 out=$HERE/build
 [ "$MODE" = par ] && out=$HERE/build-par
