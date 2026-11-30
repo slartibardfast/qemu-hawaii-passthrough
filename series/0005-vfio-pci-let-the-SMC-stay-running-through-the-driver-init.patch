@@ -1,0 +1,95 @@
+From fd6a16fd87c4f9db43da7f9c1d9b9f7773414b66 Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Mon, 30 Nov 2026 19:06:46 +0000
+Subject: [PATCH] vfio-pci: let the SMC stay running through the driver init
+
+---
+ hw/vfio/pci-quirks.c | 32 +++++++++++++++++++++-----------
+ hw/vfio/pci.c        |  2 ++
+ hw/vfio/pci.h        |  1 +
+ hw/vfio/trace-events |  1 +
+ 4 files changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index 6020b4408..a0204e9c0 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -1506,17 +1506,27 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     trace_vfio_quirk_ati_bonaire_reset_timeout(vdev->vbasedev.name);
+ 
+ reset_smc:
+-    /* Reset SMC */
+-    vfio_region_write(&vdev->bars[5].region, 0x200, 0x80000000, 4);
+-    data = vfio_region_read(&vdev->bars[5].region, 0x204, 4);
+-    data |= 1;
+-    vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
+-
+-    /* Disable SMC clock */
+-    vfio_region_write(&vdev->bars[5].region, 0x200, 0x80000004, 4);
+-    data = vfio_region_read(&vdev->bars[5].region, 0x204, 4);
+-    data |= 1;
+-    vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
++    if (vdev->radeon_smc_leave_running) {
++        /*
++         * The experiment keeps the SMC running through the driver's init: the ring test runs
++         * before the SMC block by the IP block order, so this is the one way to test that state
++         * (plan/0011#test-the-first-divergence).
++         */
++        vfio_radeon_smc_is_running(vdev, &clk, &pc);
++        trace_vfio_quirk_ati_bonaire_smc_left(vdev->vbasedev.name, clk, pc);
++    } else {
++        /* Reset SMC */
++        vfio_region_write(&vdev->bars[5].region, 0x200, 0x80000000, 4);
++        data = vfio_region_read(&vdev->bars[5].region, 0x204, 4);
++        data |= 1;
++        vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
++
++        /* Disable SMC clock */
++        vfio_region_write(&vdev->bars[5].region, 0x200, 0x80000004, 4);
++        data = vfio_region_read(&vdev->bars[5].region, 0x204, 4);
++        data |= 1;
++        vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
++    }
+ 
+     trace_vfio_quirk_ati_bonaire_reset_proof(vdev->vbasedev.name,
+                                              vfio_radeon_reset_changed(vdev, before),
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index 8534040e0..3e57a2226 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -3932,6 +3932,8 @@ static const Property vfio_pci_properties[] = {
+                      radeon_force_config_reset, false),
+     DEFINE_PROP_STRING("x-radeon-smc-firmware", VFIOPCIDevice,
+                        radeon_smc_firmware),
++    DEFINE_PROP_BOOL("x-radeon-smc-leave-running", VFIOPCIDevice,
++                     radeon_smc_leave_running, false),
+     DEFINE_PROP_UINT32("x-pci-vendor-id", VFIOPCIDevice, vendor_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-device-id", VFIOPCIDevice, device_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-sub-vendor-id", VFIOPCIDevice,
+diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
+index 17df02a22..97a89f53c 100644
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -184,6 +184,7 @@ struct VFIOPCIDevice {
+     bool no_bus_reset;
+     bool radeon_force_config_reset;
+     char *radeon_smc_firmware;
++    bool radeon_smc_leave_running;
+     bool enable_ramfb;
+     bool use_legacy_x86_rom;
+     OnOffAuto ramfb_migrate;
+diff --git a/hw/vfio/trace-events b/hw/vfio/trace-events
+index ebb471627..1fd4cf9c3 100644
+--- a/hw/vfio/trace-events
++++ b/hw/vfio/trace-events
+@@ -88,6 +88,7 @@ vfio_quirk_ati_bonaire_smc_load(const char *name, uint32_t start, uint32_t size,
+ vfio_quirk_ati_bonaire_smc_start(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
+ vfio_quirk_ati_bonaire_reset_proof(const char *name, uint32_t changed, uint32_t total) "%s changed=%u of %u"
+ vfio_quirk_ati_bonaire_reset_recovered(const char *name, uint32_t first, uint32_t usec) "%s first=0x%x usec=%u"
++vfio_quirk_ati_bonaire_smc_left(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
+ vfio_ioeventfd_exit(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d]:0x%"PRIx64
+ vfio_ioeventfd_handler(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d] -> 0x%"PRIx64
+ vfio_ioeventfd_init(const char *name, uint64_t addr, unsigned size, uint64_t data, bool vfio) "%s+0x%"PRIx64"[%d]:0x%"PRIx64" vfio:%d"
+-- 
+2.56.1
+
