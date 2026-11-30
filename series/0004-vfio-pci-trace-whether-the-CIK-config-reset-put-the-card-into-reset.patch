@@ -1,0 +1,47 @@
+From 31363ab1772873b41723933fb68a88d916f834bb Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Mon, 30 Nov 2026 18:04:30 +0000
+Subject: [PATCH] vfio-pci: trace whether the CIK config reset put the card
+ into reset
+
+---
+ hw/vfio/pci-quirks.c | 8 +++++++-
+ hw/vfio/trace-events | 1 +
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index f22cfc3b0..6020b4408 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -1489,9 +1489,15 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     vfio_pci_write_config(pdev, 0x7c, 0x39d5e86b, 4);
+     usleep(100);
+ 
+-    /* Read back the memory size to make sure we're out of reset */
++    /*
++     * Read back the memory size to make sure we're out of reset. The first read names the state
++     * the magic write left the card in: 0xffffffff means the device went into reset and the card
++     * is proven to have acted on the write; a valid value at once means the write was ignored.
++     */
++    data = vfio_region_read(&vdev->bars[5].region, 0x5428, 4);
+     for (i = 0; i < 100000; i++) {
+         if (vfio_region_read(&vdev->bars[5].region, 0x5428, 4) != 0xffffffff) {
++            trace_vfio_quirk_ati_bonaire_reset_recovered(vdev->vbasedev.name, data, i);
+             goto reset_smc;
+         }
+         usleep(1);
+diff --git a/hw/vfio/trace-events b/hw/vfio/trace-events
+index a2954db07..ebb471627 100644
+--- a/hw/vfio/trace-events
++++ b/hw/vfio/trace-events
+@@ -87,6 +87,7 @@ vfio_quirk_ati_bonaire_reset_action(const char *name, const char *action) "%s %s
+ vfio_quirk_ati_bonaire_smc_load(const char *name, uint32_t start, uint32_t size, uint32_t offset) "%s start=0x%x size=0x%x offset=0x%x"
+ vfio_quirk_ati_bonaire_smc_start(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
+ vfio_quirk_ati_bonaire_reset_proof(const char *name, uint32_t changed, uint32_t total) "%s changed=%u of %u"
++vfio_quirk_ati_bonaire_reset_recovered(const char *name, uint32_t first, uint32_t usec) "%s first=0x%x usec=%u"
+ vfio_ioeventfd_exit(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d]:0x%"PRIx64
+ vfio_ioeventfd_handler(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d] -> 0x%"PRIx64
+ vfio_ioeventfd_init(const char *name, uint64_t addr, unsigned size, uint64_t data, bool vfio) "%s+0x%"PRIx64"[%d]:0x%"PRIx64" vfio:%d"
+-- 
+2.56.1
+
