@@ -1,0 +1,223 @@
+From 1bed86386ca6cb1a4f60f5ccb77bb2ff4dc81f66 Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Mon, 30 Nov 2026 12:50:53 +0000
+Subject: [PATCH 1/2] vfio: trace the AMD CIK reset decision instead of
+ guessing it
+
+---
+ hw/vfio/pci-quirks.c        | 36 ++++++++++++++++++++++++++++-----
+ hw/vfio/pci.c               |  8 ++++++++
+ hw/vfio/trace-events        |  4 ++++
+ hw/vfio/vfio-radeon-reset.h | 40 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 83 insertions(+), 5 deletions(-)
+ create mode 100644 hw/vfio/vfio-radeon-reset.h
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index c5b4f9091..8a07737d6 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -25,6 +25,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "pci.h"
+ #include "pci-quirks.h"
++#include "vfio-radeon-reset.h"
+ #include "trace.h"
+ 
+ /*
+@@ -1249,7 +1250,8 @@ void vfio_quirk_reset(VFIOPCIDevice *vdev)
+  * config reset magic is relatively common on AMD GPUs, but the setup and SMC
+  * poking is largely ASIC specific.
+  */
+-static bool vfio_radeon_smc_is_running(VFIOPCIDevice *vdev)
++static bool vfio_radeon_smc_is_running(VFIOPCIDevice *vdev, uint32_t *clk_out,
++                                       uint32_t *pc_out)
+ {
+     uint32_t clk, pc_c;
+ 
+@@ -1262,7 +1264,9 @@ static bool vfio_radeon_smc_is_running(VFIOPCIDevice *vdev)
+     vfio_region_write(&vdev->bars[5].region, 0x200, 0x80000370, 4);
+     pc_c = vfio_region_read(&vdev->bars[5].region, 0x204, 4);
+ 
+-    return (!(clk & 1) && (0x20100 <= pc_c));
++    *clk_out = clk;
++    *pc_out = pc_c;
++    return vfio_radeon_smc_running(clk, pc_c);
+ }
+ 
+ /*
+@@ -1292,14 +1296,31 @@ static void vfio_radeon_set_gfx_only_reset(VFIOPCIDevice *vdev)
+     }
+ }
+ 
++static const char *vfio_radeon_reset_action_name(VFIORadeonResetAction action)
++{
++    switch (action) {
++    case VFIO_RADEON_RESET_DEFER:
++        return "defer";
++    case VFIO_RADEON_RESET_NO_SMC:
++        return "no-smc";
++    case VFIO_RADEON_RESET_CONFIG:
++        return "config";
++    }
++    return "unknown";
++}
++
+ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+ {
+     PCIDevice *pdev = PCI_DEVICE(vdev);
++    VFIORadeonResetAction action;
++    bool smc_running;
++    uint32_t clk = 0, pc = 0;
+     int i, ret = 0;
+     uint32_t data;
+ 
+     /* Defer to a kernel implemented reset */
+-    if (vdev->vbasedev.reset_works) {
++    action = vfio_radeon_reset_action(vdev->vbasedev.reset_works, false, false);
++    if (action == VFIO_RADEON_RESET_DEFER) {
+         trace_vfio_quirk_ati_bonaire_reset_skipped(vdev->vbasedev.name);
+         return -ENODEV;
+     }
+@@ -1307,8 +1328,13 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     /* Enable only memory BAR access */
+     vfio_pci_write_config(pdev, PCI_COMMAND, PCI_COMMAND_MEMORY, 2);
+ 
+-    /* Reset only works if SMC firmware is loaded and running */
+-    if (!vfio_radeon_smc_is_running(vdev)) {
++    /* The config reset only works while SMC firmware is loaded and running */
++    smc_running = vfio_radeon_smc_is_running(vdev, &clk, &pc);
++    trace_vfio_quirk_ati_bonaire_smc_probe(vdev->vbasedev.name, clk, pc);
++    action = vfio_radeon_reset_action(false, smc_running, false);
++    trace_vfio_quirk_ati_bonaire_reset_action(vdev->vbasedev.name,
++                                              vfio_radeon_reset_action_name(action));
++    if (action == VFIO_RADEON_RESET_NO_SMC) {
+         ret = -EINVAL;
+         trace_vfio_quirk_ati_bonaire_reset_no_smc(vdev->vbasedev.name);
+         goto out;
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index 428ab2f06..05c3d831a 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -3703,6 +3703,8 @@ static void vfio_pci_realize(PCIDevice *pdev, Error **errp)
+     vfio_pci_register_err_notifier(vdev);
+     vfio_pci_register_req_notifier(vdev);
+     vfio_setup_resetfn_quirk(vdev);
++    trace_vfio_pci_reset_caps(vdev->vbasedev.name, vdev->vbasedev.reset_works,
++                              vdev->has_flr, vdev->has_pm_reset);
+     vfio_cpr_pci_register_device(vdev);
+ 
+     return;
+@@ -3765,6 +3767,7 @@ static void vfio_exitfn(PCIDevice *pdev)
+ static void vfio_pci_reset(DeviceState *dev)
+ {
+     VFIOPCIDevice *vdev = VFIO_PCI_DEVICE(dev);
++    const char *rung = "none";
+ 
+     /* Do not reset the device during qemu_system_reset prior to cpr load */
+     if (cpr_is_incoming()) {
+@@ -3780,6 +3783,7 @@ static void vfio_pci_reset(DeviceState *dev)
+     }
+ 
+     if (vdev->resetfn && !vdev->resetfn(vdev)) {
++        rung = "quirk";
+         goto post_reset;
+     }
+ 
+@@ -3787,11 +3791,13 @@ static void vfio_pci_reset(DeviceState *dev)
+         (vdev->has_flr || !vdev->has_pm_reset) &&
+         !ioctl(vdev->vbasedev.fd, VFIO_DEVICE_RESET)) {
+         trace_vfio_pci_reset_flr(vdev->vbasedev.name);
++        rung = "device";
+         goto post_reset;
+     }
+ 
+     /* See if we can do our own bus reset */
+     if (!vfio_pci_hot_reset_one(vdev)) {
++        rung = "bus";
+         goto post_reset;
+     }
+ 
+@@ -3799,10 +3805,12 @@ static void vfio_pci_reset(DeviceState *dev)
+     if (vdev->vbasedev.reset_works && vdev->has_pm_reset &&
+         !ioctl(vdev->vbasedev.fd, VFIO_DEVICE_RESET)) {
+         trace_vfio_pci_reset_pm(vdev->vbasedev.name);
++        rung = "pm";
+         goto post_reset;
+     }
+ 
+ post_reset:
++    trace_vfio_pci_reset_rung(vdev->vbasedev.name, rung);
+     vfio_pci_post_reset(vdev);
+ }
+ 
+diff --git a/hw/vfio/trace-events b/hw/vfio/trace-events
+index bfdaf229e..0174e449e 100644
+--- a/hw/vfio/trace-events
++++ b/hw/vfio/trace-events
+@@ -45,6 +45,8 @@ vfio_add_ext_cap_dropped(const char *name, uint16_t cap, uint16_t offset) "%s 0x
+ vfio_pci_reset(const char *name) " (%s)"
+ vfio_pci_reset_flr(const char *name) "%s FLR/VFIO_DEVICE_RESET"
+ vfio_pci_reset_pm(const char *name) "%s PCI PM Reset"
++vfio_pci_reset_caps(const char *name, bool reset_works, bool has_flr, bool has_pm_reset) "%s reset_works=%d flr=%d pm=%d"
++vfio_pci_reset_rung(const char *name, const char *rung) "%s %s"
+ vfio_pci_emulated_vendor_id(const char *name, uint16_t val) "%s 0x%04x"
+ vfio_pci_emulated_device_id(const char *name, uint16_t val) "%s 0x%04x"
+ vfio_pci_emulated_sub_vendor_id(const char *name, uint16_t val) "%s 0x%04x"
+@@ -80,6 +82,8 @@ vfio_quirk_ati_bonaire_reset_no_smc(const char *name) "%s"
+ vfio_quirk_ati_bonaire_reset_timeout(const char *name) "%s"
+ vfio_quirk_ati_bonaire_reset_done(const char *name) "%s"
+ vfio_quirk_ati_bonaire_reset(const char *name) "%s"
++vfio_quirk_ati_bonaire_smc_probe(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
++vfio_quirk_ati_bonaire_reset_action(const char *name, const char *action) "%s %s"
+ vfio_ioeventfd_exit(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d]:0x%"PRIx64
+ vfio_ioeventfd_handler(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d] -> 0x%"PRIx64
+ vfio_ioeventfd_init(const char *name, uint64_t addr, unsigned size, uint64_t data, bool vfio) "%s+0x%"PRIx64"[%d]:0x%"PRIx64" vfio:%d"
+diff --git a/hw/vfio/vfio-radeon-reset.h b/hw/vfio/vfio-radeon-reset.h
+new file mode 100644
+index 000000000..c7cfb8e19
+--- /dev/null
++++ b/hw/vfio/vfio-radeon-reset.h
+@@ -0,0 +1,40 @@
++/*
++ * The AMD CIK (Bonaire/Hawaii) reset decision, kept apart from the quirk so the table a boot
++ * depends on is testable without a card (plan/0010, call/0021).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_VFIO_VFIO_RADEON_RESET_H
++#define HW_VFIO_VFIO_RADEON_RESET_H
++
++#include <stdbool.h>
++
++typedef enum VFIORadeonResetAction {
++    /* A kernel reset works: the quirk must leave the device alone. */
++    VFIO_RADEON_RESET_DEFER,
++    /* The SMC is stopped, so the AMD PCI config reset cannot complete. */
++    VFIO_RADEON_RESET_NO_SMC,
++    /* Run the config reset: the SMC runs, or the experiment forces the attempt. */
++    VFIO_RADEON_RESET_CONFIG,
++} VFIORadeonResetAction;
++
++static inline VFIORadeonResetAction vfio_radeon_reset_action(bool reset_works,
++                                                             bool smc_running,
++                                                             bool force_config)
++{
++    if (reset_works) {
++        return VFIO_RADEON_RESET_DEFER;
++    }
++    if (!smc_running && !force_config) {
++        return VFIO_RADEON_RESET_NO_SMC;
++    }
++    return VFIO_RADEON_RESET_CONFIG;
++}
++
++/* ci_smc.c:ci_is_smc_running(): the clock gate is open and the PC has left the boot ROM. */
++static inline bool vfio_radeon_smc_running(unsigned clk, unsigned pc)
++{
++    return !(clk & 1) && (0x20100 <= pc);
++}
++
++#endif /* HW_VFIO_VFIO_RADEON_RESET_H */
+-- 
+2.56.1
+

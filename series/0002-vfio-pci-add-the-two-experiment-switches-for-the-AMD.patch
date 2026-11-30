@@ -1,0 +1,82 @@
+From 3a7b8dc9411673f40efc6a794a7b1941be061bcf Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Mon, 30 Nov 2026 12:51:09 +0000
+Subject: [PATCH 2/2] vfio-pci: add the two experiment switches for the AMD CIK
+ reset
+
+---
+ hw/vfio/pci-quirks.c |  3 ++-
+ hw/vfio/pci.c        | 15 +++++++++++++++
+ hw/vfio/pci.h        |  2 ++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index 8a07737d6..953781356 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -1331,7 +1331,8 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     /* The config reset only works while SMC firmware is loaded and running */
+     smc_running = vfio_radeon_smc_is_running(vdev, &clk, &pc);
+     trace_vfio_quirk_ati_bonaire_smc_probe(vdev->vbasedev.name, clk, pc);
+-    action = vfio_radeon_reset_action(false, smc_running, false);
++    action = vfio_radeon_reset_action(false, smc_running,
++                                      vdev->radeon_force_config_reset);
+     trace_vfio_quirk_ati_bonaire_reset_action(vdev->vbasedev.name,
+                                               vfio_radeon_reset_action_name(action));
+     if (action == VFIO_RADEON_RESET_NO_SMC) {
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index 05c3d831a..bfe43f6b5 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -3796,6 +3796,10 @@ static void vfio_pci_reset(DeviceState *dev)
+     }
+ 
+     /* See if we can do our own bus reset */
++    if (vdev->no_bus_reset) {
++        rung = "bus-skipped";
++        goto post_reset;
++    }
+     if (!vfio_pci_hot_reset_one(vdev)) {
+         rung = "bus";
+         goto post_reset;
+@@ -3923,6 +3927,9 @@ static const Property vfio_pci_properties[] = {
+                      false),
+     DEFINE_PROP_BOOL("x-no-vfio-ioeventfd", VFIOPCIDevice, no_vfio_ioeventfd,
+                      false),
++    DEFINE_PROP_BOOL("x-no-bus-reset", VFIOPCIDevice, no_bus_reset, false),
++    DEFINE_PROP_BOOL("x-radeon-force-config-reset", VFIOPCIDevice,
++                     radeon_force_config_reset, false),
+     DEFINE_PROP_UINT32("x-pci-vendor-id", VFIOPCIDevice, vendor_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-device-id", VFIOPCIDevice, device_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-sub-vendor-id", VFIOPCIDevice,
+@@ -3993,6 +4000,14 @@ static void vfio_pci_class_init(ObjectClass *klass, const void *data)
+                                           "x-no-kvm-msix",
+                                           "Disable direct VFIO->KVM MSIx injection. Allows to "
+                                           "trace MSIx interrupts (DEBUG)");
++    object_class_property_set_description(klass, /* 2.5 */
++                                          "x-no-bus-reset",
++                                          "Skip the bus-reset fallthrough after the device reset "
++                                          "fails (DEBUG, plan/0010)");
++    object_class_property_set_description(klass, /* 2.5 */
++                                          "x-radeon-force-config-reset",
++                                          "Run the AMD CIK config reset even when the SMC is stopped "
++                                          "(DEBUG, plan/0010)");
+     object_class_property_set_description(klass, /* 2.5 */
+                                           "x-pci-vendor-id",
+                                           "Override PCI Vendor ID with provided value (DEBUG)");
+diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
+index c9ab94987..c9678e17a 100644
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -181,6 +181,8 @@ struct VFIOPCIDevice {
+     bool no_geforce_quirks;
+     bool no_kvm_ioeventfd;
+     bool no_vfio_ioeventfd;
++    bool no_bus_reset;
++    bool radeon_force_config_reset;
+     bool enable_ramfb;
+     bool use_legacy_x86_rom;
+     OnOffAuto ramfb_migrate;
+-- 
+2.56.1
+
