@@ -1,0 +1,291 @@
+From 68d6fc44f5637fa70ce3314707e6d4a9f0eaaf54 Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Mon, 30 Nov 2026 17:50:49 +0000
+Subject: [PATCH] vfio-pci: start the AMD CIK SMC and prove the config reset
+ with it running
+
+---
+ hw/vfio/pci-quirks.c        | 144 ++++++++++++++++++++++++++++++++++++
+ hw/vfio/pci.c               |   2 +
+ hw/vfio/pci.h               |   1 +
+ hw/vfio/trace-events        |   3 +
+ hw/vfio/vfio-radeon-reset.h |  36 +++++++++
+ 5 files changed, 186 insertions(+)
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index 953781356..f22cfc3b0 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -1269,6 +1269,141 @@ static bool vfio_radeon_smc_is_running(VFIOPCIDevice *vdev, uint32_t *clk_out,
+     return vfio_radeon_smc_running(clk, pc_c);
+ }
+ 
++/*
++ * The CIK SMC, as ci_smumgr.c and cikd.h name it: the indirect dword pair, the system registers
++ * the loader touches, and the two flags the kernel waits on.
++ */
++#define VFIO_RADEON_SMC_IND_INDEX       0x200
++#define VFIO_RADEON_SMC_IND_DATA        0x204
++#define VFIO_RADEON_SMC_RESET_CNTL      0x80000000
++#define VFIO_RADEON_SMC_CLOCK_CNTL_0    0x80000004
++#define VFIO_RADEON_SMC_MISC_CNTL       0x80000010
++#define VFIO_RADEON_SMC_FIRMWARE_FLAGS  0x3F800
++#define VFIO_RADEON_SMC_RCU_UC_EVENTS   0xC0000004
++#define VFIO_RADEON_SMC_RAM_END         0x40000
++#define VFIO_RADEON_SMC_BOOT_SEQ_DONE   0x80
++#define VFIO_RADEON_SMC_INT_ENABLED     0x1
++
++static uint32_t vfio_radeon_smc_ind_read(VFIOPCIDevice *vdev, uint32_t index)
++{
++    vfio_region_write(&vdev->bars[5].region, VFIO_RADEON_SMC_IND_INDEX, index, 4);
++    return vfio_region_read(&vdev->bars[5].region, VFIO_RADEON_SMC_IND_DATA, 4);
++}
++
++static void vfio_radeon_smc_ind_write(VFIOPCIDevice *vdev, uint32_t index, uint32_t value)
++{
++    vfio_region_write(&vdev->bars[5].region, VFIO_RADEON_SMC_IND_INDEX, index, 4);
++    vfio_region_write(&vdev->bars[5].region, VFIO_RADEON_SMC_IND_DATA, value, 4);
++}
++
++static bool vfio_radeon_smc_ind_wait(VFIOPCIDevice *vdev, uint32_t index, uint32_t mask,
++                                     uint32_t want, unsigned budget_usec)
++{
++    unsigned spent;
++
++    for (spent = 0; spent < budget_usec; spent += 100) {
++        if ((vfio_radeon_smc_ind_read(vdev, index) & mask) == want) {
++            return true;
++        }
++        usleep(100);
++    }
++    return false;
++}
++
++static void vfio_radeon_smc_set_bit(VFIOPCIDevice *vdev, uint32_t index, uint32_t bit,
++                                    bool on)
++{
++    uint32_t value = vfio_radeon_smc_ind_read(vdev, index);
++
++    vfio_radeon_smc_ind_write(vdev, index, on ? (value | bit) : (value & ~bit));
++}
++
++/*
++ * Load and start the SMC the way ci_smumgr.c does on CIK: wait for its boot sequence, enable the
++ * pre-fetcher, hold it in reset with the clock stopped, write the image through the indirect dword
++ * pair, write the four-byte jump stub at SMC address 0, then enable the clock and release the
++ * reset. The image's own header names the SMC RAM address and the byte range. The return value is
++ * the card's answer, not the writes.
++ */
++static bool vfio_radeon_smc_start(VFIOPCIDevice *vdev, uint32_t *clk_out, uint32_t *pc_out)
++{
++    g_autofree char *data = NULL;
++    struct vfio_radeon_smc_image image;
++    gsize len = 0;
++    gsize i;
++
++    if (!vdev->radeon_smc_firmware ||
++        !g_file_get_contents(vdev->radeon_smc_firmware, &data, &len, NULL) ||
++        !vfio_radeon_smc_image_parse((const uint8_t *)data, len, &image)) {
++        error_report("vfio-pci: %s: cannot read the SMC firmware image",
++                     vdev->vbasedev.name);
++        return false;
++    }
++    trace_vfio_quirk_ati_bonaire_smc_load(vdev->vbasedev.name, image.start, image.size,
++                                          image.offset);
++
++    vfio_radeon_smc_ind_wait(vdev, VFIO_RADEON_SMC_RCU_UC_EVENTS,
++                             VFIO_RADEON_SMC_BOOT_SEQ_DONE,
++                             VFIO_RADEON_SMC_BOOT_SEQ_DONE, 100000);
++    vfio_radeon_smc_ind_write(vdev, VFIO_RADEON_SMC_MISC_CNTL, 1);
++    vfio_radeon_smc_set_bit(vdev, VFIO_RADEON_SMC_CLOCK_CNTL_0, 1, true);
++    vfio_radeon_smc_set_bit(vdev, VFIO_RADEON_SMC_RESET_CNTL, 1, true);
++    for (i = 0; i < image.size; i += 4) {
++        const uint8_t *src = (const uint8_t *)data + image.offset + i;
++        uint32_t dword = ((uint32_t)src[0] << 24) | ((uint32_t)src[1] << 16) |
++                         ((uint32_t)src[2] << 8) | (uint32_t)src[3];
++
++        vfio_radeon_smc_ind_write(vdev, image.start + i, dword);
++    }
++    /* ci_program_jump_on_start(): the stub at address 0 jumps to the code. */
++    vfio_radeon_smc_ind_write(vdev, 0, 0xE0008040);
++    vfio_radeon_smc_set_bit(vdev, VFIO_RADEON_SMC_CLOCK_CNTL_0, 1, false);
++    vfio_radeon_smc_set_bit(vdev, VFIO_RADEON_SMC_RESET_CNTL, 1, false);
++    vfio_radeon_smc_ind_wait(vdev, VFIO_RADEON_SMC_FIRMWARE_FLAGS,
++                             VFIO_RADEON_SMC_INT_ENABLED,
++                             VFIO_RADEON_SMC_INT_ENABLED, 100000);
++    return vfio_radeon_smc_is_running(vdev, clk_out, pc_out);
++}
++
++/*
++ * The registers a config reset should move. The proof of a reset is that the ones it touches
++ * changed, so the quirk reads this set before and after the magic write and traces the count.
++ */
++static const uint32_t vfio_radeon_reset_probe_regs[] = {
++    0x8010, /* GRBM_STATUS */
++    0x8680, /* CP_STAT */
++    0x8700, /* CP_RB0_RPTR */
++    0xC114, /* CP_RB0_WPTR */
++    0x86D8, /* CP_ME_CNTL */
++    0x821C, /* CP_CPF_STATUS */
++    0x8678, /* CP_STALLED_STAT2 */
++    0x5428, /* the memory size the completion check reads */
++};
++
++static void vfio_radeon_reset_snapshot(VFIOPCIDevice *vdev, uint32_t *values)
++{
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(vfio_radeon_reset_probe_regs); i++) {
++        values[i] = vfio_region_read(&vdev->bars[5].region,
++                                     vfio_radeon_reset_probe_regs[i], 4);
++    }
++}
++
++static unsigned vfio_radeon_reset_changed(VFIOPCIDevice *vdev, const uint32_t *values)
++{
++    unsigned changed = 0;
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(vfio_radeon_reset_probe_regs); i++) {
++        if (vfio_region_read(&vdev->bars[5].region,
++                             vfio_radeon_reset_probe_regs[i], 4) != values[i]) {
++            changed++;
++        }
++    }
++    return changed;
++}
++
+ /*
+  * The scope of a config reset is controlled by a mode bit in the misc register
+  * and a fuse, exposed as a bit in another register.  The fuse is the default
+@@ -1315,6 +1450,7 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     VFIORadeonResetAction action;
+     bool smc_running;
+     uint32_t clk = 0, pc = 0;
++    uint32_t before[ARRAY_SIZE(vfio_radeon_reset_probe_regs)];
+     int i, ret = 0;
+     uint32_t data;
+ 
+@@ -1331,6 +1467,10 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     /* The config reset only works while SMC firmware is loaded and running */
+     smc_running = vfio_radeon_smc_is_running(vdev, &clk, &pc);
+     trace_vfio_quirk_ati_bonaire_smc_probe(vdev->vbasedev.name, clk, pc);
++    if (!smc_running && vdev->radeon_smc_firmware) {
++        smc_running = vfio_radeon_smc_start(vdev, &clk, &pc);
++        trace_vfio_quirk_ati_bonaire_smc_start(vdev->vbasedev.name, clk, pc);
++    }
+     action = vfio_radeon_reset_action(false, smc_running,
+                                       vdev->radeon_force_config_reset);
+     trace_vfio_quirk_ati_bonaire_reset_action(vdev->vbasedev.name,
+@@ -1343,6 +1483,7 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+ 
+     /* Make sure only the GFX function is reset */
+     vfio_radeon_set_gfx_only_reset(vdev);
++    vfio_radeon_reset_snapshot(vdev, before);
+ 
+     /* AMD PCI config reset */
+     vfio_pci_write_config(pdev, 0x7c, 0x39d5e86b, 4);
+@@ -1371,6 +1512,9 @@ reset_smc:
+     data |= 1;
+     vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
+ 
++    trace_vfio_quirk_ati_bonaire_reset_proof(vdev->vbasedev.name,
++                                             vfio_radeon_reset_changed(vdev, before),
++                                             (uint32_t)ARRAY_SIZE(vfio_radeon_reset_probe_regs));
+     trace_vfio_quirk_ati_bonaire_reset_done(vdev->vbasedev.name);
+ 
+ out:
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index bfe43f6b5..8534040e0 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -3930,6 +3930,8 @@ static const Property vfio_pci_properties[] = {
+     DEFINE_PROP_BOOL("x-no-bus-reset", VFIOPCIDevice, no_bus_reset, false),
+     DEFINE_PROP_BOOL("x-radeon-force-config-reset", VFIOPCIDevice,
+                      radeon_force_config_reset, false),
++    DEFINE_PROP_STRING("x-radeon-smc-firmware", VFIOPCIDevice,
++                       radeon_smc_firmware),
+     DEFINE_PROP_UINT32("x-pci-vendor-id", VFIOPCIDevice, vendor_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-device-id", VFIOPCIDevice, device_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-sub-vendor-id", VFIOPCIDevice,
+diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
+index c9678e17a..17df02a22 100644
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -183,6 +183,7 @@ struct VFIOPCIDevice {
+     bool no_vfio_ioeventfd;
+     bool no_bus_reset;
+     bool radeon_force_config_reset;
++    char *radeon_smc_firmware;
+     bool enable_ramfb;
+     bool use_legacy_x86_rom;
+     OnOffAuto ramfb_migrate;
+diff --git a/hw/vfio/trace-events b/hw/vfio/trace-events
+index 0174e449e..a2954db07 100644
+--- a/hw/vfio/trace-events
++++ b/hw/vfio/trace-events
+@@ -84,6 +84,9 @@ vfio_quirk_ati_bonaire_reset_done(const char *name) "%s"
+ vfio_quirk_ati_bonaire_reset(const char *name) "%s"
+ vfio_quirk_ati_bonaire_smc_probe(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
+ vfio_quirk_ati_bonaire_reset_action(const char *name, const char *action) "%s %s"
++vfio_quirk_ati_bonaire_smc_load(const char *name, uint32_t start, uint32_t size, uint32_t offset) "%s start=0x%x size=0x%x offset=0x%x"
++vfio_quirk_ati_bonaire_smc_start(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
++vfio_quirk_ati_bonaire_reset_proof(const char *name, uint32_t changed, uint32_t total) "%s changed=%u of %u"
+ vfio_ioeventfd_exit(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d]:0x%"PRIx64
+ vfio_ioeventfd_handler(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d] -> 0x%"PRIx64
+ vfio_ioeventfd_init(const char *name, uint64_t addr, unsigned size, uint64_t data, bool vfio) "%s+0x%"PRIx64"[%d]:0x%"PRIx64" vfio:%d"
+diff --git a/hw/vfio/vfio-radeon-reset.h b/hw/vfio/vfio-radeon-reset.h
+index c7cfb8e19..7225b0055 100644
+--- a/hw/vfio/vfio-radeon-reset.h
++++ b/hw/vfio/vfio-radeon-reset.h
+@@ -8,6 +8,8 @@
+ #define HW_VFIO_VFIO_RADEON_RESET_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
+ 
+ typedef enum VFIORadeonResetAction {
+     /* A kernel reset works: the quirk must leave the device alone. */
+@@ -37,4 +39,38 @@ static inline bool vfio_radeon_smc_running(unsigned clk, unsigned pc)
+     return !(clk & 1) && (0x20100 <= pc);
+ }
+ 
++/*
++ * The SMU firmware header v1.0 (amdgpu_ucode.h): a 32-byte common header, then ucode_start_addr.
++ * The image is the byte range the card's SMC loads at ucode_start_addr in SMC RAM, which ends at
++ * 0x40000 (cikd.h:SMC_RAM_END).
++ */
++struct vfio_radeon_smc_image {
++    uint32_t start;
++    uint32_t size;
++    uint32_t offset;
++};
++
++static inline uint32_t vfio_radeon_le32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline bool vfio_radeon_smc_image_parse(const uint8_t *data, size_t len,
++                                               struct vfio_radeon_smc_image *image)
++{
++    if (len < 36) {
++        return false;
++    }
++    image->size = vfio_radeon_le32(data + 20);
++    image->offset = vfio_radeon_le32(data + 24);
++    image->start = vfio_radeon_le32(data + 32);
++    if (!image->size || (image->size & 3) || image->offset > len ||
++        image->size > len - image->offset || image->start >= 0x40000 ||
++        image->size > 0x40000 - image->start) {
++        return false;
++    }
++    return true;
++}
++
+ #endif /* HW_VFIO_VFIO_RADEON_RESET_H */
+-- 
+2.56.1
+

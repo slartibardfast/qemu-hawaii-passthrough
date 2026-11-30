@@ -2,4 +2,5 @@ kind	name	sha256	note
 tarball	qemu-11.1.3.tar.xz	5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22	https://download.qemu.org/qemu-11.1.3.tar.xz
 patch	0001-vfio-trace-the-AMD-CIK-reset-decision-instead-of-gue.patch	860c165492cfd1002913ad3d5103c2eaf3c1c5c81a9c3a0894631e654f4d673a	vfio: trace the AMD CIK reset decision instead of
 patch	0002-vfio-pci-add-the-two-experiment-switches-for-the-AMD.patch	0bbac4d24ef1018076340d4e1485c2c2b7081a7afe4c73b6b24bdc60633f1793	vfio-pci: add the two experiment switches for the AMD CIK
-artifact	build/bin/qemu-system-x86_64	42a238706223a3c610aaaf29e6fe5a6b8f022115b89c16849630fd1561fc2f9b	QEMU emulator version 11.1.3 (plan0010)
+patch	0003-vfio-pci-start-the-AMD-CIK-SMC-and-prove-the-config-reset.patch	2f576ed89b511def59d4a75f25a6fe04bf9c7f70993a080b3d4fa44ca26e44c2	vfio-pci: start the AMD CIK SMC and prove the config reset
+artifact	build/bin/qemu-system-x86_64	f5d32b4862e7dcbbc396c0f782e964cae0bf02147c7e3d31ee4cbb946c1910ee	QEMU emulator version 11.1.3 (plan0010)

@@ -11,6 +11,42 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void put_le32(uint8_t *p, uint32_t value)
+{
+    p[0] = value;
+    p[1] = value >> 8;
+    p[2] = value >> 16;
+    p[3] = value >> 24;
+}
+
+/*
+ * The SMC image parse: the header's byte fields, the RAM bounds, and the refusals that keep a wrong
+ * file from being written into the card (plan/0011#reset-the-card-with-the-smc-running).
+ */
+static void test_smc_image(void)
+{
+    uint8_t buf[0x1100] = { 0 };
+    struct vfio_radeon_smc_image image = { 0 };
+
+    put_le32(buf + 20, 0x1000);  /* ucode_size_bytes */
+    put_le32(buf + 24, 0x20);    /* ucode_array_offset_bytes */
+    put_le32(buf + 32, 0x20000); /* ucode_start_addr */
+    assert(vfio_radeon_smc_image_parse(buf, sizeof(buf), &image));
+    assert(image.start == 0x20000 && image.size == 0x1000 && image.offset == 0x20);
+
+    assert(!vfio_radeon_smc_image_parse(buf, 35, &image));
+    put_le32(buf + 20, 0x1002);
+    assert(!vfio_radeon_smc_image_parse(buf, sizeof(buf), &image));
+    put_le32(buf + 20, 0x1000);
+    put_le32(buf + 24, 0x2000);
+    assert(!vfio_radeon_smc_image_parse(buf, sizeof(buf), &image));
+    put_le32(buf + 24, 0x20);
+    put_le32(buf + 32, 0x40000);
+    assert(!vfio_radeon_smc_image_parse(buf, sizeof(buf), &image));
+    put_le32(buf + 32, 0x3F800);
+    assert(!vfio_radeon_smc_image_parse(buf, sizeof(buf), &image));
+}
+
 int main(void)
 {
     /* ci_smc.c:ci_is_smc_running(): clock gate bit 0 clear and the PC past the boot ROM. */
@@ -29,6 +65,8 @@ int main(void)
     /* The SMC running: the config reset runs. */
     assert(vfio_radeon_reset_action(false, true, false) == VFIO_RADEON_RESET_CONFIG);
 
-    puts("ok: the AMD CIK reset decision table");
+    test_smc_image();
+
+    puts("ok: the AMD CIK reset decision table and the SMC image parse");
     return 0;
 }
