@@ -5,4 +5,5 @@ patch	0002-vfio-pci-add-the-two-experiment-switches-for-the-AMD.patch	0bbac4d24e
 patch	0003-vfio-pci-start-the-AMD-CIK-SMC-and-prove-the-config-reset.patch	2f576ed89b511def59d4a75f25a6fe04bf9c7f70993a080b3d4fa44ca26e44c2	vfio-pci: start the AMD CIK SMC and prove the config reset
 patch	0004-vfio-pci-trace-whether-the-CIK-config-reset-put-the-card-into-reset.patch	81a8f1170d8d156124ee07b0f897537d55b4cf5786d7f4717b600de827d38852	vfio-pci: trace whether the CIK config reset put the card
 patch	0005-vfio-pci-let-the-SMC-stay-running-through-the-driver-init.patch	24d4ed1521f40a96c27703504d1b06a9330827552eb35ff11504d662ecd4926c	vfio-pci: let the SMC stay running through the driver init
-artifact	build/bin/qemu-system-x86_64	a4f915c7f77b1f4834bb541388742a4ef0485dd8c23f1bf1bd0b9aedad55c7f8	QEMU emulator version 11.1.3 (plan0010)
+patch	0006-vfio-pci-route-the-AMD-CIK-config-reset-through-the-host.patch	dba8d9620765286c0b294ae6c7d3e317374f864d256f6be98dcc7aca93455324	vfio-pci: route the AMD CIK config reset through the host's
+artifact	build/bin/qemu-system-x86_64	cf21804f69618529998dffdb8e887556298e1d2ebd915539af04bd0a8294cf00	QEMU emulator version 11.1.3 (plan0010)
