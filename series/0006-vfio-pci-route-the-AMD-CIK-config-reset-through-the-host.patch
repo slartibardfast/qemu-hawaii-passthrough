@@ -1,0 +1,217 @@
+From 8b0972fd1ee36db7b3f06f7e321016c32d00422a Mon Sep 17 00:00:00 2001
+From: builder <builder@localhost>
+Date: Wed, 2 Dec 2026 01:31:31 +0000
+Subject: [PATCH] vfio-pci: route the AMD CIK config reset through the host's
+ config file
+
+---
+ hw/vfio/pci-quirks.c | 96 +++++++++++++++++++++++++++++++++++++++++---
+ hw/vfio/pci.c        | 10 +++++
+ hw/vfio/pci.h        |  3 ++
+ hw/vfio/trace-events |  2 +
+ 4 files changed, 106 insertions(+), 5 deletions(-)
+
+diff --git a/hw/vfio/pci-quirks.c b/hw/vfio/pci-quirks.c
+index a0204e9..47d67ef 100644
+--- a/hw/vfio/pci-quirks.c
++++ b/hw/vfio/pci-quirks.c
+@@ -1444,6 +1444,76 @@ static const char *vfio_radeon_reset_action_name(VFIORadeonResetAction action)
+     return "unknown";
+ }
+ 
++/*
++ * The AMD config reset magic at 0x7c lands on a read-only field of the card's PCI Express
++ * capability, which the host's vfio-pci drops while reporting success. The host's config file
++ * takes the PCI core's raw path (pci_user_write_config_dword calls bus->ops->write), so a write
++ * there reaches the card. The kernel gates it on kernel lockdown and the file's mode alone.
++ */
++#define RADEON_CONFIG_RESET_ADDR  0x7c
++#define RADEON_CONFIG_RESET_MAGIC 0x39d5e86b
++
++/*
++ * Registers a guest's driver programs (gfx_v7_0 and gmc_v7_0): a config reset returns them to their
++ * power-on defaults, so their values before and after the magic name whether the card reset.
++ */
++static const uint32_t vfio_radeon_reset_state_regs[] = {
++    0xC100, /* CP_RB0_BASE */
++    0xC104, /* CP_RB0_CNTL */
++    0xC2C4, /* CP_RB0_BASE_HI */
++    0x86D8, /* CP_ME_CNTL */
++    0x8680, /* CP_STAT */
++    0x1410, /* VM_CONTEXT0_CNTL */
++};
++
++static void vfio_radeon_reset_state(VFIOPCIDevice *vdev, const char *when)
++{
++    uint32_t v[G_N_ELEMENTS(vfio_radeon_reset_state_regs)];
++    size_t i;
++
++    for (i = 0; i < G_N_ELEMENTS(v); i++) {
++        v[i] = vfio_region_read(&vdev->bars[5].region, vfio_radeon_reset_state_regs[i], 4);
++    }
++    trace_vfio_quirk_ati_bonaire_reset_regs(vdev->vbasedev.name, when,
++                                            v[0], v[1], v[2], v[3], v[4], v[5]);
++}
++
++static int vfio_radeon_config_open(VFIOPCIDevice *vdev)
++{
++    g_autofree char *path = g_strdup_printf("%s/config", vdev->vbasedev.sysfsdev);
++
++    return qemu_open(path, O_RDWR, NULL);
++}
++
++/* One write on an open descriptor, so the reset window is not spent in open and close. */
++static ssize_t vfio_radeon_config_reset_write(VFIOPCIDevice *vdev, int fd, const char *who)
++{
++    uint32_t magic = cpu_to_le32(RADEON_CONFIG_RESET_MAGIC);
++    ssize_t ret;
++
++    ret = pwrite(fd, &magic, sizeof(magic), RADEON_CONFIG_RESET_ADDR);
++    trace_vfio_quirk_ati_bonaire_reset_write(vdev->vbasedev.name, who, ret, ret < 0 ? errno : 0);
++    return ret;
++}
++
++void vfio_radeon_guest_config_write(VFIOPCIDevice *vdev, uint32_t addr, uint32_t val, int len)
++{
++    g_autofree char *path = NULL;
++    int fd;
++
++    if (addr == RADEON_CONFIG_RESET_ADDR && len == 4 &&
++        val == RADEON_CONFIG_RESET_MAGIC) {
++        path = g_strdup_printf("%s/config", vdev->vbasedev.sysfsdev);
++        fd = qemu_open(path, O_RDWR, NULL);
++        if (fd < 0) {
++            trace_vfio_quirk_ati_bonaire_reset_write(vdev->vbasedev.name, "guest", -1, errno);
++            return;
++        }
++        vfio_radeon_config_reset_write(vdev, fd, "guest");
++        close(fd);
++    }
++}
++
+ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+ {
+     PCIDevice *pdev = PCI_DEVICE(vdev);
+@@ -1451,11 +1521,15 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     bool smc_running;
+     uint32_t clk = 0, pc = 0;
+     uint32_t before[ARRAY_SIZE(vfio_radeon_reset_probe_regs)];
+-    int i, ret = 0;
++    int i, ret = 0, cfg_fd = -1;
+     uint32_t data;
+ 
+-    /* Defer to a kernel implemented reset */
+-    action = vfio_radeon_reset_action(vdev->vbasedev.reset_works, false, false);
++    /*
++     * Defer to a kernel implemented reset, unless the sysfs route is on: the kernel's bus reset
++     * does not reach this card, and the route is the experiment's delta.
++     */
++    action = vfio_radeon_reset_action(vdev->vbasedev.reset_works &&
++                                      !vdev->radeon_sysfs_reset, false, false);
+     if (action == VFIO_RADEON_RESET_DEFER) {
+         trace_vfio_quirk_ati_bonaire_reset_skipped(vdev->vbasedev.name);
+         return -ENODEV;
+@@ -1484,10 +1558,21 @@ static int vfio_radeon_reset(VFIOPCIDevice *vdev)
+     /* Make sure only the GFX function is reset */
+     vfio_radeon_set_gfx_only_reset(vdev);
+     vfio_radeon_reset_snapshot(vdev, before);
++    vfio_radeon_reset_state(vdev, "before");
++    if (vdev->radeon_sysfs_reset) {
++        cfg_fd = vfio_radeon_config_open(vdev);
++        if (cfg_fd < 0) {
++            trace_vfio_quirk_ati_bonaire_reset_write(vdev->vbasedev.name, "reset", -1, errno);
++        }
++    }
+ 
+     /* AMD PCI config reset */
+-    vfio_pci_write_config(pdev, 0x7c, 0x39d5e86b, 4);
+-    usleep(100);
++    if (cfg_fd >= 0) {
++        vfio_radeon_config_reset_write(vdev, cfg_fd, "reset");
++    } else {
++        vfio_pci_write_config(pdev, RADEON_CONFIG_RESET_ADDR, RADEON_CONFIG_RESET_MAGIC, 4);
++        usleep(100);
++    }
+ 
+     /*
+      * Read back the memory size to make sure we're out of reset. The first read names the state
+@@ -1528,6 +1613,7 @@ reset_smc:
+         vfio_region_write(&vdev->bars[5].region, 0x204, data, 4);
+     }
+ 
++    vfio_radeon_reset_state(vdev, "after");
+     trace_vfio_quirk_ati_bonaire_reset_proof(vdev->vbasedev.name,
+                                              vfio_radeon_reset_changed(vdev, before),
+                                              (uint32_t)ARRAY_SIZE(vfio_radeon_reset_probe_regs));
+diff --git a/hw/vfio/pci.c b/hw/vfio/pci.c
+index 3e57a22..adae26c 100644
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -1457,6 +1457,10 @@ void vfio_pci_write_config(PCIDevice *pdev,
+ 
+     trace_vfio_pci_write_config(vdev->vbasedev.name, addr, val, len);
+ 
++    if (vdev->radeon_sysfs_reset) {
++        vfio_radeon_guest_config_write(vdev, addr, val, len);
++    }
++
+     /* Write everything to VFIO, let it filter out what we can't write */
+     ret = vfio_pci_config_space_write(vdev, addr, len, &val_le);
+     if (ret != len) {
+@@ -3934,6 +3938,8 @@ static const Property vfio_pci_properties[] = {
+                        radeon_smc_firmware),
+     DEFINE_PROP_BOOL("x-radeon-smc-leave-running", VFIOPCIDevice,
+                      radeon_smc_leave_running, false),
++    DEFINE_PROP_BOOL("x-radeon-sysfs-reset", VFIOPCIDevice,
++                     radeon_sysfs_reset, false),
+     DEFINE_PROP_UINT32("x-pci-vendor-id", VFIOPCIDevice, vendor_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-device-id", VFIOPCIDevice, device_id, PCI_ANY_ID),
+     DEFINE_PROP_UINT32("x-pci-sub-vendor-id", VFIOPCIDevice,
+@@ -4012,6 +4018,10 @@ static void vfio_pci_class_init(ObjectClass *klass, const void *data)
+                                           "x-radeon-force-config-reset",
+                                           "Run the AMD CIK config reset even when the SMC is stopped "
+                                           "(DEBUG, plan/0010)");
++    object_class_property_set_description(klass, /* 2.5 */
++                                          "x-radeon-sysfs-reset",
++                                          "Write the AMD CIK config reset magic, QEMU's and the "
++                                          "guest's, through the host's config file (DEBUG, plan/0011)");
+     object_class_property_set_description(klass, /* 2.5 */
+                                           "x-pci-vendor-id",
+                                           "Override PCI Vendor ID with provided value (DEBUG)");
+diff --git a/hw/vfio/pci.h b/hw/vfio/pci.h
+index 97a89f5..7cc8cf2 100644
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -185,6 +185,7 @@ struct VFIOPCIDevice {
+     bool radeon_force_config_reset;
+     char *radeon_smc_firmware;
+     bool radeon_smc_leave_running;
++    bool radeon_sysfs_reset;
+     bool enable_ramfb;
+     bool use_legacy_x86_rom;
+     OnOffAuto ramfb_migrate;
+@@ -255,6 +256,8 @@ void vfio_bar_quirk_setup(VFIOPCIDevice *vdev, int nr);
+ void vfio_bar_quirk_exit(VFIOPCIDevice *vdev, int nr);
+ void vfio_bar_quirk_finalize(VFIOPCIDevice *vdev, int nr);
+ void vfio_setup_resetfn_quirk(VFIOPCIDevice *vdev);
++void vfio_radeon_guest_config_write(VFIOPCIDevice *vdev, uint32_t addr, uint32_t val,
++                                  int len);
+ bool vfio_add_virt_caps(VFIOPCIDevice *vdev, Error **errp);
+ void vfio_rom_quirk_setup(VFIOPCIDevice *vdev);
+ void vfio_quirk_reset(VFIOPCIDevice *vdev);
+diff --git a/hw/vfio/trace-events b/hw/vfio/trace-events
+index 1fd4cf9..bda3031 100644
+--- a/hw/vfio/trace-events
++++ b/hw/vfio/trace-events
+@@ -89,6 +89,8 @@ vfio_quirk_ati_bonaire_smc_start(const char *name, uint32_t clk, uint32_t pc) "%
+ vfio_quirk_ati_bonaire_reset_proof(const char *name, uint32_t changed, uint32_t total) "%s changed=%u of %u"
+ vfio_quirk_ati_bonaire_reset_recovered(const char *name, uint32_t first, uint32_t usec) "%s first=0x%x usec=%u"
+ vfio_quirk_ati_bonaire_smc_left(const char *name, uint32_t clk, uint32_t pc) "%s clk=0x%x pc=0x%x"
++vfio_quirk_ati_bonaire_reset_write(const char *name, const char *who, ssize_t ret, int err) "%s %s ret=%zd errno=%d"
++vfio_quirk_ati_bonaire_reset_regs(const char *name, const char *when, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t r4, uint32_t r5) "%s %s rb0_base=0x%x rb0_cntl=0x%x rb0_base_hi=0x%x me_cntl=0x%x cp_stat=0x%x vm0_cntl=0x%x"
+ vfio_ioeventfd_exit(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d]:0x%"PRIx64
+ vfio_ioeventfd_handler(const char *name, uint64_t addr, unsigned size, uint64_t data) "%s+0x%"PRIx64"[%d] -> 0x%"PRIx64
+ vfio_ioeventfd_init(const char *name, uint64_t addr, unsigned size, uint64_t data, bool vfio) "%s+0x%"PRIx64"[%d]:0x%"PRIx64" vfio:%d"
+-- 
+2.56.1
+

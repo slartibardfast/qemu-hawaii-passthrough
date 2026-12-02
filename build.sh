@@ -11,6 +11,7 @@
 #        build.sh --par      the same with no patch applied, installed under build-par/
 #        build.sh --check    the artifact matches the digest MANIFEST.tsv records
 #        build.sh --test     compile and run the decision-table test against the patched source
+#        OUT=DIR build.sh    the same, installed under DIR; MANIFEST.tsv stays as recorded (plan/0011)
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$HERE"
@@ -81,7 +82,7 @@ fi
 
 prepare_source
 
-out=$HERE/build
+out=${OUT:-$HERE/build}
 [ "$MODE" = par ] && out=$HERE/build-par
 rm -rf "$WORK/build" "$out"
 mkdir -p "$WORK/build"
@@ -101,7 +102,7 @@ ninja -C "$WORK/build" -j "$JOBS"
 ninja -C "$WORK/build" install
 "$out/bin/qemu-system-x86_64" --version | head -1
 
-if [ "$MODE" = build ]; then
+if [ "$MODE" = build ] && [ "$out" = $HERE/build ]; then
   {
     printf 'kind\tname\tsha256\tnote\n'
     printf 'tarball\t%s\t%s\t%s\n' "$TARBALL" "$(sha "$WORK/dl/$TARBALL")" "$URL"
